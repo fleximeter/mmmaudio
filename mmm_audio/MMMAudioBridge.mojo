@@ -1,5 +1,5 @@
 from std.atomic import Atomic
-from std.ffi import c_int, c_ulong
+from std.ffi import c_int, c_ulong, external_call
 from std.python import Python, PythonObject
 from std.python.bindings import PythonModuleBuilder
 
@@ -7,7 +7,7 @@ from std.os import abort
 from std.memory import *
 from std.memory.alloc import unsafe_alloc
 from std.origin import MutAnyOrigin, MutUntrackedOrigin
-from std.sys import simd_width_of
+from std.sys import CompilationTarget, simd_width_of
 
 from mmm_audio.constants import *
 from mmm_audio.MMMWorld_Module import MMMWorld, Environment
@@ -138,6 +138,22 @@ struct AudioState(Movable):
 
 
 @doc_hidden
+def request_realtime_priority(priority: Int):
+    """Gives the calling thread SCHED_FIFO scheduling. Does nothing off Linux."""
+    comptime if CompilationTarget.is_linux():
+        # On Linux `struct sched_param` is a single int, a pid of 0 means the
+        # calling thread, and SCHED_FIFO is 1.
+        var param = c_int(priority)
+        var result = external_call["sched_setscheduler", c_int](
+            c_int(0), c_int(1), Pointer(to=param)
+        )
+        if result == 0:
+            print("Audio thread has real-time priority", priority)
+        else:
+            print("Real-time priority was refused; check `ulimit -r`")
+
+
+@doc_hidden
 def audio_callback(
     p_input: Int,
     p_output: Int,
@@ -159,6 +175,10 @@ def audio_callback(
     var bridge = MutPointer[MMMAudioBridge, MutAnyOrigin](
         unsafe_from_address=p_user_data
     )
+    if not bridge[].priority_requested:
+        bridge[].priority_requested = True
+        request_realtime_priority(70)
+
     try:
         bridge[].fill_output_buffer(p_input, p_output, Int(frame_count))
     except error:
@@ -188,6 +208,7 @@ struct MMMAudioBridge(Movable, Writable):
     var in_device_name: String
     var out_device_name: String
     var stream: PaStream  # 0 until open_audio_stream is called
+    var priority_requested: Bool  # set by the first callback of a stream
 
     # Lanes per step of the float64 -> float32 clip on the way out.
     comptime simd_width = simd_width_of[DType.float64]() * 4
@@ -268,6 +289,7 @@ struct MMMAudioBridge(Movable, Writable):
         self.out_scratch = unsafe_alloc[Float64](max(block_size * out_chans, 1))
 
         self.stream = 0
+        self.priority_requested = False
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write("MMMAudioBridge with sample_rate=", self.world[].sample_rate, ", block_size=", self.environment_ptr[].block_size)
@@ -310,6 +332,7 @@ struct MMMAudioBridge(Movable, Writable):
             return PythonObject(None)
 
         ref env = py_self[].environment_ptr[]
+        py_self[].priority_requested = False  # a new stream has a new thread
         py_self[].stream = py_self[].portaudio_ptr[].open_stream(
             py_self[].input_device,
             py_self[].output_device,
